@@ -49,10 +49,25 @@ jobs:
               id=$(gh api "$api" -f tag_name="$tag" -f target_commitish=main -f name="$tag" -f body='' -F draft=true --jq .id)
             fi
             [[ $id =~ ^[0-9]+$ ]]
-            gh release upload "$tag" c1.bin "$patch" --clobber
-            gh api "$api/$id" | verify_assets
+            for asset in $(gh api "$api/$id" --jq '.assets[].id'); do
+              gh api -X DELETE "$api/assets/$asset"
+            done
+            for file in c1.bin "$patch"; do
+              curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+                --data-binary "@$file" "https://uploads.github.com/$api/$id/assets?name=$file" \
+                | jq -e --arg name "$file" --arg hash "sha256:$(sha256sum "$file" | cut -d' ' -f1)" \
+                  '.name == $name and .digest == $hash' >/dev/null
+            done
+            for i in {1..10}; do
+              if gh api "$api/$id?check=$i" | verify_assets; then break; fi
+              sleep 2
+            done
+            gh api "$api/$id?check=final" | verify_assets
             gh api -X PATCH "$api/$id" -F draft=false -f make_latest=true --silent
           fi
-          gh api "$api/tags/$tag" | verify_assets
-          [[ $(gh api "$api/latest" --jq '.tag_name') == "$tag" ]]
+          for i in {1..15}; do
+            if [[ $(gh api "$api/latest?check=$i" --jq '.tag_name') == "$tag" ]]; then break; fi
+            sleep 2
+          done
+          gh api "$api/latest?check=final" | verify_assets
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
