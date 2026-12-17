@@ -1,0 +1,58 @@
+name: Publish
+on:
+  push:
+    branches: ['codex/d[0-9][0-9][0-9][0-9][0-9][0-9]']
+
+permissions:
+  contents: write
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'acityboy-dev/silent-delta' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=${GITHUB_REF_NAME#codex/}
+          [[ $tag =~ ^d[0-9]{6}$ ]]
+          files=(*.dat)
+          [[ ${#files[@]} == 1 && -f c1.bin && ! -L c1.bin && -s c1.bin ]]
+          patch=${files[0]}
+          [[ $patch =~ ^[0-9a-f]{64}\.dat$ && -f "$patch" && ! -L "$patch" && -s "$patch" ]]
+          [[ $(sha256sum "$patch" | cut -d' ' -f1).dat == "$patch" ]]
+          [[ $(stat -c%s c1.bin) -le 1048576 ]]
+          catalog=$(sha256sum c1.bin | cut -d' ' -f1)
+          verify_assets() {
+            jq -e --arg c "sha256:$catalog" --arg p "$patch" --arg d "sha256:${patch%.dat}" '
+              (.assets | length == 2) and
+              any(.assets[]; .name == "c1.bin" and .digest == $c) and
+              any(.assets[]; .name == $p and .digest == $d)' >/dev/null
+          }
+          api="repos/$GITHUB_REPOSITORY/releases"
+          latest=$(gh api "$api/latest" --jq '.tag_name')
+          [[ $latest =~ ^d[0-9]{6}$ ]]
+          if [[ $latest != "$tag" ]]; then
+            [[ $((10#${tag#d})) -eq $((10#${latest#d}+1)) ]]
+            id=$(gh api "$api?per_page=100" --jq ".[] | select(.tag_name == \"$tag\" and .draft) | .id")
+            if [[ -z $id ]]; then
+              id=$(gh api "$api" -f tag_name="$tag" -f target_commitish=main -f name="$tag" -f body='' -F draft=true --jq .id)
+            fi
+            [[ $id =~ ^[0-9]+$ ]]
+            gh release upload "$tag" c1.bin "$patch" --clobber
+            gh api "$api/$id" | verify_assets
+            gh api -X PATCH "$api/$id" -F draft=false -f make_latest=true --silent
+          fi
+          gh api "$api/tags/$tag" | verify_assets
+          [[ $(gh api "$api/latest" --jq '.tag_name') == "$tag" ]]
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
